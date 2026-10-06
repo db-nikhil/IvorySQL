@@ -1146,6 +1146,7 @@ typedef struct PLiSQL_stmt_execsql
 	bool		mod_stmt_set;	/* is mod_stmt valid yet? */
 	bool		into;			/* INTO supplied? */
 	bool		strict;			/* INTO STRICT flag */
+	bool		bulk_collect;	/* BULK COLLECT INTO supplied? */
 	PLiSQL_variable *target;	/* INTO target (record or row) */
 }			PLiSQL_stmt_execsql;
 
@@ -1484,7 +1485,6 @@ extern bool plisql_print_strict_params;
 extern bool plisql_check_asserts;
 
 extern bool plisql_inside_autonomous_transaction;
-
 /* extra compile-time and run-time checks */
 #define PLISQL_XCHECK_NONE 0
 #define PLISQL_XCHECK_SHADOWVAR (1 << 1)

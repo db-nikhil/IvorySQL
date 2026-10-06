@@ -5199,6 +5199,434 @@ exec_prepare_plan(PLiSQL_execstate * estate,
 }
 
 
+static bool
+get_collection_meta(PLiSQL_var *var, PLiSQL_coll_meta *meta)
+{
+	if (var->datatype == NULL)
+		return false;
+
+	if (var->datatype->tbltype != NULL)
+	{
+		plisql_coll_meta_from_tbltype(var->datatype->tbltype, meta);
+		return true;
+	}
+	else if (var->datatype->typisarray)
+	{
+		meta->elemtypoid = get_element_type(var->datatype->typoid);
+		meta->elemtypmod = var->datatype->atttypmod;
+		meta->elemcollation = var->datatype->collation;
+		meta->tbl_kind = PLISQL_TBL_NESTED_TABLE;
+		meta->varray_limit = -1;
+		meta->arraytypoid = var->datatype->typoid;
+		get_typlenbyvalalign(meta->elemtypoid, &meta->elmlen, &meta->elmbyval,
+							 &meta->elmalign);
+		return true;
+	}
+	return false;
+}
+
+static void
+exec_bulk_collect(PLiSQL_execstate * estate,
+				  PLiSQL_variable * target,
+				  SPITupleTable * tuptab,
+				  uint64 n)
+{
+	int			ntargets;
+	PLiSQL_var **target_vars;
+	PLiSQL_datum *target_datum = (PLiSQL_datum *) target;
+	PLiSQL_coll_meta *metas;
+	int			td_natts = tuptab->tupdesc->natts;
+
+	if (target_datum->dtype == PLISQL_DTYPE_ROW)
+	{
+		PLiSQL_row *row = (PLiSQL_row *) target_datum;
+
+		ntargets = row->nfields;
+		target_vars = (PLiSQL_var **) palloc(ntargets * sizeof(PLiSQL_var *));
+		for (int t = 0; t < ntargets; t++)
+		{
+			PLiSQL_datum *d = plisql_get_datum(estate, estate->datums[row->varnos[t]]);
+
+			if (d->dtype != PLISQL_DTYPE_VAR)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATATYPE_MISMATCH),
+						 errmsg("BULK COLLECT INTO target must be a collection variable")));
+			target_vars[t] = (PLiSQL_var *) d;
+		}
+	}
+	else if (target_datum->dtype == PLISQL_DTYPE_VAR)
+	{
+		ntargets = 1;
+		target_vars = (PLiSQL_var **) palloc(sizeof(PLiSQL_var *));
+		target_vars[0] = (PLiSQL_var *) target_datum;
+	}
+	else
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("BULK COLLECT INTO target must be a collection variable")));
+	}
+
+	metas = (PLiSQL_coll_meta *) palloc(ntargets * sizeof(PLiSQL_coll_meta));
+	for (int t = 0; t < ntargets; t++)
+	{
+		PLiSQL_var *v = target_vars[t];
+
+		if (!get_collection_meta(v, &metas[t]))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					 errmsg("variable \"%s\" is not a collection", v->refname)));
+
+		if (metas[t].tbl_kind == PLISQL_TBL_VARRAY &&
+			metas[t].varray_limit >= 0 &&
+			n > metas[t].varray_limit)
+		{
+			ereport(ERROR,
+					(errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
+					 errmsg("VARRAY limit exceeded: declared %d",
+							metas[t].varray_limit)));
+		}
+	}
+
+	if (ntargets == 1)
+	{
+		bool		elem_is_composite = false;
+		TupleDesc	target_tupdesc = NULL;
+
+		if (metas[0].elemtypoid == RECORDOID ||
+			get_typtype(metas[0].elemtypoid) == TYPTYPE_COMPOSITE)
+		{
+			target_tupdesc = lookup_rowtype_tupdesc_noerror(metas[0].elemtypoid,
+															metas[0].elemtypmod,
+															true);
+			if (target_tupdesc != NULL)
+			{
+				/*
+				 * If the query returns a single column whose datatype already
+				 * matches the composite element type, treat it as a direct
+				 * column assignment rather than decomposing fields.
+				 */
+				if (td_natts == 1 &&
+					TupleDescAttr(tuptab->tupdesc, 0)->atttypid == metas[0].elemtypoid)
+				{
+					ReleaseTupleDesc(target_tupdesc);
+					target_tupdesc = NULL;
+					elem_is_composite = false;
+				}
+				else
+					elem_is_composite = true;
+			}
+		}
+
+		if (elem_is_composite)
+		{
+			int			vtd_natts = target_tupdesc->natts;
+			int			non_dropped_natts = 0;
+
+			for (int f = 0; f < vtd_natts; f++)
+			{
+				if (!TupleDescAttr(target_tupdesc, f)->attisdropped)
+					non_dropped_natts++;
+			}
+
+			if (td_natts != non_dropped_natts)
+			{
+				ereport(ERROR,
+						(errcode(ERRCODE_DATATYPE_MISMATCH),
+						 errmsg("number of query columns (%d) does not match number of fields in target record (%d)",
+								td_natts, non_dropped_natts)));
+			}
+
+			if (n == 0)
+			{
+				ArrayType  *arr = construct_empty_array(metas[0].elemtypoid);
+
+				if (target_vars[0]->datatype->tbltype != NULL)
+				{
+					PLiSQL_expanded_collection *coll;
+
+					coll = plisql_var_collection_import(estate, target_vars[0],
+														PointerGetDatum(arr), false);
+					plisql_var_collection_assign(estate, target_vars[0], coll);
+				}
+				else
+				{
+					exec_assign_value(estate, (PLiSQL_datum *) target_vars[0],
+									  PointerGetDatum(arr), false,
+									  target_vars[0]->datatype->typoid,
+									  target_vars[0]->datatype->atttypmod);
+				}
+			}
+			else
+			{
+				Datum	   *elems = (Datum *) palloc(n * sizeof(Datum));
+				bool	   *nulls = (bool *) palloc0(n * sizeof(bool));
+				Datum	   *src_values = (Datum *) palloc(td_natts * sizeof(Datum));
+				bool	   *src_nulls = (bool *) palloc(td_natts * sizeof(bool));
+				Datum	   *col_values = (Datum *) palloc(vtd_natts * sizeof(Datum));
+				bool	   *col_nulls = (bool *) palloc(vtd_natts * sizeof(bool));
+				int			dims[1];
+				int			lbs[1];
+				ArrayType  *arr;
+
+				for (uint64 r = 0; r < n; r++)
+				{
+					HeapTuple	src_tuple = tuptab->vals[r];
+					int			anum = 0;
+					HeapTuple	row_tuple;
+
+					heap_deform_tuple(src_tuple, tuptab->tupdesc, src_values, src_nulls);
+
+					for (int f = 0; f < vtd_natts; f++)
+					{
+						Form_pg_attribute attr = TupleDescAttr(target_tupdesc, f);
+
+						if (attr->attisdropped)
+						{
+							col_values[f] = (Datum) 0;
+							col_nulls[f] = true;
+							continue;
+						}
+
+						while (anum < td_natts && TupleDescAttr(tuptab->tupdesc, anum)->attisdropped)
+							anum++;
+
+						if (anum < td_natts)
+						{
+							Datum		val = src_values[anum];
+							bool		isnull = src_nulls[anum];
+							Oid			valtype = TupleDescAttr(tuptab->tupdesc, anum)->atttypid;
+							int32		valtypmod = TupleDescAttr(tuptab->tupdesc, anum)->atttypmod;
+
+							if (!isnull)
+							{
+								val = exec_cast_value(estate, val, &isnull,
+													  valtype, valtypmod,
+													  attr->atttypid, attr->atttypmod);
+							}
+							col_values[f] = val;
+							col_nulls[f] = isnull;
+							anum++;
+						}
+						else
+						{
+							col_values[f] = (Datum) 0;
+							col_nulls[f] = true;
+						}
+					}
+
+					row_tuple = heap_form_tuple(target_tupdesc, col_values, col_nulls);
+					elems[r] = HeapTupleGetDatum(row_tuple);
+					nulls[r] = false;
+				}
+
+				dims[0] = n;
+				lbs[0] = 1;
+				arr = construct_md_array(elems, nulls, 1, dims, lbs,
+										 metas[0].elemtypoid,
+										 metas[0].elmlen,
+										 metas[0].elmbyval,
+										 metas[0].elmalign);
+
+				if (target_vars[0]->datatype->tbltype != NULL)
+				{
+					PLiSQL_expanded_collection *coll;
+
+					coll = plisql_var_collection_import(estate, target_vars[0],
+														PointerGetDatum(arr), false);
+					plisql_var_collection_assign(estate, target_vars[0], coll);
+				}
+				else
+				{
+					exec_assign_value(estate, (PLiSQL_datum *) target_vars[0],
+									  PointerGetDatum(arr), false,
+									  target_vars[0]->datatype->typoid,
+									  target_vars[0]->datatype->atttypmod);
+				}
+			}
+
+			ReleaseTupleDesc(target_tupdesc);
+		}
+		else
+		{
+			/* Single target, scalar collection */
+			if (td_natts != 1)
+			{
+				ereport(ERROR,
+						(errcode(ERRCODE_DATATYPE_MISMATCH),
+						 errmsg("number of destination variables (1) does not match number of query columns (%d)",
+								td_natts)));
+			}
+
+			if (n == 0)
+			{
+				ArrayType  *arr = construct_empty_array(metas[0].elemtypoid);
+
+				if (target_vars[0]->datatype->tbltype != NULL)
+				{
+					PLiSQL_expanded_collection *coll;
+
+					coll = plisql_var_collection_import(estate, target_vars[0],
+														PointerGetDatum(arr), false);
+					plisql_var_collection_assign(estate, target_vars[0], coll);
+				}
+				else
+				{
+					exec_assign_value(estate, (PLiSQL_datum *) target_vars[0],
+									  PointerGetDatum(arr), false,
+									  target_vars[0]->datatype->typoid,
+									  target_vars[0]->datatype->atttypmod);
+				}
+			}
+			else
+			{
+				Datum	   *elems = (Datum *) palloc(n * sizeof(Datum));
+				bool	   *nulls = (bool *) palloc(n * sizeof(bool));
+				Datum		src_val;
+				bool		src_isnull;
+				int			dims[1];
+				int			lbs[1];
+				ArrayType  *arr;
+
+				for (uint64 r = 0; r < n; r++)
+				{
+					HeapTuple	src_tuple = tuptab->vals[r];
+
+					heap_deform_tuple(src_tuple, tuptab->tupdesc, &src_val, &src_isnull);
+					if (!src_isnull)
+					{
+						src_val = exec_cast_value(estate, src_val, &src_isnull,
+												  TupleDescAttr(tuptab->tupdesc, 0)->atttypid,
+												  TupleDescAttr(tuptab->tupdesc, 0)->atttypmod,
+												  metas[0].elemtypoid, metas[0].elemtypmod);
+					}
+					elems[r] = src_val;
+					nulls[r] = src_isnull;
+				}
+
+				dims[0] = n;
+				lbs[0] = 1;
+				arr = construct_md_array(elems, nulls, 1, dims, lbs,
+										 metas[0].elemtypoid,
+										 metas[0].elmlen,
+										 metas[0].elmbyval,
+										 metas[0].elmalign);
+
+				if (target_vars[0]->datatype->tbltype != NULL)
+				{
+					PLiSQL_expanded_collection *coll;
+
+					coll = plisql_var_collection_import(estate, target_vars[0],
+														PointerGetDatum(arr), false);
+					plisql_var_collection_assign(estate, target_vars[0], coll);
+				}
+				else
+				{
+					exec_assign_value(estate, (PLiSQL_datum *) target_vars[0],
+									  PointerGetDatum(arr), false,
+									  target_vars[0]->datatype->typoid,
+									  target_vars[0]->datatype->atttypmod);
+				}
+			}
+		}
+	}
+	else
+	{
+		/* Multiple targets (ntargets > 1) */
+		if (ntargets != td_natts)
+		{
+			ereport(ERROR,
+					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					 errmsg("number of destination variables (%d) does not match number of query columns (%d)",
+							ntargets, td_natts)));
+		}
+
+		if (n == 0)
+		{
+			for (int t = 0; t < ntargets; t++)
+			{
+				ArrayType  *arr = construct_empty_array(metas[t].elemtypoid);
+
+				if (target_vars[t]->datatype->tbltype != NULL)
+				{
+					PLiSQL_expanded_collection *coll;
+
+					coll = plisql_var_collection_import(estate, target_vars[t],
+														PointerGetDatum(arr), false);
+					plisql_var_collection_assign(estate, target_vars[t], coll);
+				}
+				else
+				{
+					exec_assign_value(estate, (PLiSQL_datum *) target_vars[t],
+									  PointerGetDatum(arr), false,
+									  target_vars[t]->datatype->typoid,
+									  target_vars[t]->datatype->atttypmod);
+				}
+			}
+		}
+		else
+		{
+			Datum	   *src_values = (Datum *) palloc(td_natts * sizeof(Datum));
+			bool	   *src_nulls = (bool *) palloc(td_natts * sizeof(bool));
+
+			for (int t = 0; t < ntargets; t++)
+			{
+				Datum	   *elems = (Datum *) palloc(n * sizeof(Datum));
+				bool	   *nulls = (bool *) palloc(n * sizeof(bool));
+				int			dims[1];
+				int			lbs[1];
+				ArrayType  *arr;
+
+				for (uint64 r = 0; r < n; r++)
+				{
+					HeapTuple	src_tuple = tuptab->vals[r];
+					Datum		val;
+					bool		isnull;
+
+					heap_deform_tuple(src_tuple, tuptab->tupdesc, src_values, src_nulls);
+					val = src_values[t];
+					isnull = src_nulls[t];
+
+					if (!isnull)
+					{
+						val = exec_cast_value(estate, val, &isnull,
+											  TupleDescAttr(tuptab->tupdesc, t)->atttypid,
+											  TupleDescAttr(tuptab->tupdesc, t)->atttypmod,
+											  metas[t].elemtypoid, metas[t].elemtypmod);
+					}
+					elems[r] = val;
+					nulls[r] = isnull;
+				}
+
+				dims[0] = n;
+				lbs[0] = 1;
+				arr = construct_md_array(elems, nulls, 1, dims, lbs,
+										 metas[t].elemtypoid,
+										 metas[t].elmlen,
+										 metas[t].elmbyval,
+										 metas[t].elmalign);
+
+				if (target_vars[t]->datatype->tbltype != NULL)
+				{
+					PLiSQL_expanded_collection *coll;
+
+					coll = plisql_var_collection_import(estate, target_vars[t],
+														PointerGetDatum(arr), false);
+					plisql_var_collection_assign(estate, target_vars[t], coll);
+				}
+				else
+				{
+					exec_assign_value(estate, (PLiSQL_datum *) target_vars[t],
+									  PointerGetDatum(arr), false,
+									  target_vars[t]->datatype->typoid,
+									  target_vars[t]->datatype->atttypmod);
+				}
+			}
+		}
+	}
+}
+
+
 /* ----------
  * exec_stmt_execsql			Execute an SQL statement (possibly with INTO).
  *
@@ -5267,7 +5695,7 @@ exec_stmt_execsql(PLiSQL_execstate * estate,
 	 * errors we might issue would likely look different, so avoid using this
 	 * code path for non-simple cases.)
 	 */
-	if (expr->expr_simple_expr && stmt->into)
+	if (expr->expr_simple_expr && stmt->into && !stmt->bulk_collect)
 	{
 		PLiSQL_datum *target = estate->datums[stmt->target->dno];
 
@@ -5344,7 +5772,9 @@ exec_stmt_execsql(PLiSQL_execstate * estate,
 	 */
 	if (stmt->into)
 	{
-		if (stmt->strict || stmt->mod_stmt || too_many_rows_level)
+		if (stmt->bulk_collect)
+			tcount = 0;
+		else if (stmt->strict || stmt->mod_stmt || too_many_rows_level)
 			tcount = 2;
 		else
 			tcount = 1;
@@ -5436,12 +5866,16 @@ exec_stmt_execsql(PLiSQL_execstate * estate,
 		/* Fetch target's datum entry */
 		target = (PLiSQL_variable *) plisql_get_datum(estate, estate->datums[stmt->target->dno]);
 
+		if (stmt->bulk_collect)
+		{
+			exec_bulk_collect(estate, target, tuptab, n);
+		}
 		/*
 		 * If SELECT ... INTO specified STRICT, and the query didn't find
 		 * exactly one row, throw an error.  If STRICT was not specified, then
 		 * allow the query to find any number of rows.
 		 */
-		if (n == 0)
+		else if (n == 0)
 		{
 			if (stmt->strict)
 			{
