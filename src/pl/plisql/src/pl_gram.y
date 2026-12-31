@@ -331,6 +331,7 @@ static	PLiSQL_stmt	*try_build_collection_method_stmt(PLcword *cword, int locatio
 %token <keyword>	K_AUTONOMOUS_TRANSACTION
 %token <keyword>	K_BACKWARD
 %token <keyword>	K_BEGIN
+%token <keyword>	K_BULK
 %token <keyword>	K_BY
 %token <keyword>	K_CALL
 %token <keyword>	K_CASE
@@ -338,6 +339,7 @@ static	PLiSQL_stmt	*try_build_collection_method_stmt(PLcword *cword, int locatio
 %token <keyword>	K_CLOSE
 %token <keyword>	K_COLLATE
 %token <keyword>	K_COLLATION
+%token <keyword>	K_COLLECT
 %token <keyword>	K_COLUMN
 %token <keyword>	K_COLUMN_NAME
 %token <keyword>	K_COMMIT
@@ -3613,11 +3615,13 @@ unreserved_keyword	:
 				| K_ASSERT
 				| K_AUTHID
 				| K_BACKWARD
+				| K_BULK
 				| K_CALL
 				| K_CHAIN
 				| K_CLOSE
 				| K_COLLATE
 				| K_COLLATION
+				| K_COLLECT
 				| K_COLUMN
 				| K_COLUMN_NAME
 				| K_COMMIT
@@ -3732,11 +3736,13 @@ unit_name_keyword:
 				| K_ASSERT
 				| K_AUTHID
 				| K_BACKWARD
+				| K_BULK
 				| K_CALL
 				| K_CHAIN
 				| K_CLOSE
 				| K_COLLATE
 				| K_COLLATION
+				| K_COLLECT
 				| K_COLUMN
 				| K_COLUMN_NAME
 				| K_COMMIT
@@ -4430,7 +4436,11 @@ make_execsql_stmt(int firsttoken, int location, PLword *word, YYSTYPE *yylvalp, 
 	PLiSQL_expr		*expr;
 	PLiSQL_variable	*target = NULL;
 	int					tok;
-	int					prev_tok;
+	int					prev_tok = 0;
+	int					prev_prev_tok = 0;
+	int					prev_tok_loc = -1;
+	int					prev_prev_tok_loc = -1;
+	bool				is_bulk_collect = false;
 	bool				have_into = false;
 	bool				have_strict = false;
 	int					into_start_loc = -1;
@@ -4484,13 +4494,19 @@ make_execsql_stmt(int firsttoken, int location, PLword *word, YYSTYPE *yylvalp, 
 	 * break this logic again ... beware!
 	 */
 	tok = firsttoken;
+	prev_tok_loc = location;
 	if (tok == T_WORD && strcmp(word->ident, "create") == 0)
 		tokens[token_count] = 'c';
 	token_count++;
 
 	for (;;)
 	{
+		prev_prev_tok = prev_tok;
+		prev_prev_tok_loc = prev_tok_loc;
+
 		prev_tok = tok;
+		prev_tok_loc = *yyllocp;
+
 		tok = yylex(yylvalp, yyllocp, yyscanner);
 		if (have_into && into_end_loc < 0)
 			into_end_loc = *yyllocp;	/* token after the INTO part */
@@ -4542,7 +4558,15 @@ make_execsql_stmt(int firsttoken, int location, PLword *word, YYSTYPE *yylvalp, 
 			if (have_into)
 				yyerror(yyllocp, NULL,  yyscanner, "INTO specified more than once");
 			have_into = true;
-			into_start_loc = *yyllocp;
+			if (prev_tok == K_COLLECT && prev_prev_tok == K_BULK)
+			{
+				is_bulk_collect = true;
+				into_start_loc = prev_prev_tok_loc;
+			}
+			else
+			{
+				into_start_loc = *yyllocp;
+			}
 			plisql_IdentifierLookup = IDENTIFIER_LOOKUP_NORMAL;
 			read_into_target(&target, &have_strict, yylvalp, yyllocp, yyscanner);
 			plisql_IdentifierLookup = IDENTIFIER_LOOKUP_EXPR;
@@ -4581,6 +4605,7 @@ make_execsql_stmt(int firsttoken, int location, PLword *word, YYSTYPE *yylvalp, 
 	execsql->sqlstmt = expr;
 	execsql->into	 = have_into;
 	execsql->strict	 = have_strict;
+	execsql->bulk_collect = is_bulk_collect;
 	execsql->target	 = target;
 
 	return (PLiSQL_stmt *) execsql;

@@ -1629,7 +1629,8 @@ dump_execsql(PLiSQL_stmt_execsql * stmt)
 	if (stmt->target != NULL)
 	{
 		dump_ind();
-		printf("    INTO%s target = %d %s\n",
+		printf("    INTO%s%s target = %d %s\n",
+			   stmt->bulk_collect ? " BULK COLLECT" : "",
 			   stmt->strict ? " STRICT" : "",
 			   stmt->target->dno, stmt->target->refname);
 	}

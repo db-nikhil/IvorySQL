@@ -1988,6 +1988,54 @@ DROP PACKAGE test_tab_sparse_pkg;
 SELECT 1 AS session_still_usable_after_phase2_errors;
 
 --
+-- BULK COLLECT INTO with collection of package-defined record types
+--
+CREATE TABLE t_bulk_test (
+   id   INT,
+   name VARCHAR2(100)
+);
+
+INSERT INTO t_bulk_test VALUES (1, 'Alice');
+INSERT INTO t_bulk_test VALUES (2, 'Bob');
+INSERT INTO t_bulk_test VALUES (3, 'Carol');
+INSERT INTO t_bulk_test VALUES (4, 'Dave');
+INSERT INTO t_bulk_test VALUES (5, 'Eve');
+
+CREATE OR REPLACE PACKAGE pkg2 AS
+   TYPE t_rec IS RECORD (c1 INT, c2 VARCHAR2(100));
+   TYPE t_tbl IS TABLE OF t_rec;
+   FUNCTION func3 RETURN t_tbl;
+END pkg2;
+/
+
+CREATE OR REPLACE PACKAGE BODY pkg2 AS
+   FUNCTION func3 RETURN t_tbl IS
+      v t_tbl;
+   BEGIN
+      SELECT id, name
+        BULK COLLECT INTO v
+        FROM t_bulk_test
+       WHERE id <= 3
+       ORDER BY id;
+      RETURN v;
+   END func3;
+END pkg2;
+/
+
+DECLARE
+   d pkg2.t_tbl;
+BEGIN
+   d := pkg2.func3;
+   FOR i IN 1 .. d.COUNT LOOP
+      RAISE INFO '% - %', (d(i)).c1, (d(i)).c2;
+   END LOOP;
+END;
+/
+
+DROP TABLE t_bulk_test;
+DROP PACKAGE pkg2;
+
+--
 -- Collections of a "TYPE ... IS RECORD" element.  The backing type is
 -- record[] and each element tuple carries the record's blessed typmod.
 -- coll(i).field := value rewrites one field of the element in place,
